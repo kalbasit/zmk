@@ -55,6 +55,7 @@ struct peripheral_slot {
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
     struct bt_gatt_subscribe_params batt_lvl_subscribe_params;
     struct bt_gatt_read_params batt_lvl_read_params;
+    struct k_work_delayable batt_lvl_read_work;
 #endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING) */
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_PERIPHERAL_HID_INDICATORS)
     uint16_t update_hid_indicators;
@@ -219,9 +220,18 @@ int release_peripheral_slot(int index) {
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_PERIPHERAL_HID_INDICATORS)
     slot->update_hid_indicators = 0;
 #endif // IS_ENABLED(CONFIG_ZMK_SPLIT_PERIPHERAL_HID_INDICATORS)
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
+    k_work_cancel_delayable(&slot->batt_lvl_read_work);
+    slot->batt_lvl_subscribe_params.value_handle = 0;
+    slot->batt_lvl_read_params.single.handle = 0;
+#endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING) */
 
     return 0;
 }
+
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
+static void split_central_batt_lvl_read_work_handler(struct k_work *work);
+#endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING) */
 
 int reserve_peripheral_slot(const bt_addr_le_t *addr) {
     int i = zmk_ble_put_peripheral_addr(addr);
@@ -229,6 +239,10 @@ int reserve_peripheral_slot(const bt_addr_le_t *addr) {
         if (peripherals[i].state == PERIPHERAL_SLOT_STATE_OPEN) {
             // Be sure the slot is fully reinitialized.
             release_peripheral_slot(i);
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
+            k_work_init_delayable(&peripherals[i].batt_lvl_read_work,
+                                  split_central_batt_lvl_read_work_handler);
+#endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING) */
             peripherals[i].state = PERIPHERAL_SLOT_STATE_CONNECTING;
             return i;
         }
@@ -393,44 +407,6 @@ static uint8_t split_central_notify_func(struct bt_conn *conn,
 
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
 
-static uint8_t split_central_battery_level_notify_func(struct bt_conn *conn,
-                                                       struct bt_gatt_subscribe_params *params,
-                                                       const void *data, uint16_t length) {
-    struct peripheral_slot *slot = peripheral_slot_for_conn(conn);
-
-    if (!slot) {
-        LOG_ERR("No peripheral state found for connection");
-        return BT_GATT_ITER_CONTINUE;
-    }
-
-    if (!data) {
-        LOG_DBG("[UNSUBSCRIBED]");
-        params->value_handle = 0U;
-        return BT_GATT_ITER_STOP;
-    }
-
-    if (length == 0) {
-        LOG_ERR("Zero length battery notification received");
-        return BT_GATT_ITER_CONTINUE;
-    }
-
-    LOG_DBG("[BATTERY LEVEL NOTIFICATION] data %p length %u", data, length);
-    uint8_t battery_level = ((uint8_t *)data)[0];
-    LOG_DBG("Battery level: %u", battery_level);
-
-    struct peripheral_event_wrapper ev = {
-        .source = peripheral_slot_index_for_conn(conn),
-        .event = {.type = ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_BATTERY_EVENT,
-                  .data = {.battery_event = {
-                               .level = battery_level,
-                           }}}};
-
-    k_msgq_put(&peripheral_event_msgq, &ev, K_NO_WAIT);
-    k_work_submit(&peripheral_event_work);
-
-    return BT_GATT_ITER_CONTINUE;
-}
-
 static uint8_t split_central_battery_level_read_func(struct bt_conn *conn, uint8_t err,
                                                      struct bt_gatt_read_params *params,
                                                      const void *data, uint16_t length) {
@@ -473,6 +449,24 @@ static uint8_t split_central_battery_level_read_func(struct bt_conn *conn, uint8
     k_work_submit(&peripheral_event_work);
 
     return BT_GATT_ITER_CONTINUE;
+}
+
+static void split_central_batt_lvl_read_work_handler(struct k_work *work) {
+    struct k_work_delayable *dwork = k_work_delayable_from_work(work);
+    struct peripheral_slot *slot = CONTAINER_OF(dwork, struct peripheral_slot, batt_lvl_read_work);
+
+    if (!slot->conn || !slot->batt_lvl_read_params.single.handle) {
+        return;
+    }
+
+    int err = bt_gatt_read(slot->conn, &slot->batt_lvl_read_params);
+    if (err) {
+        LOG_WRN("Failed to read peripheral battery level: %d", err);
+    }
+
+    if (slot->conn) {
+        k_work_reschedule(&slot->batt_lvl_read_work, K_SECONDS(60));
+    }
 }
 
 #endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING) */
@@ -624,18 +618,29 @@ static uint8_t split_central_chrc_discovery_func(struct bt_conn *conn,
         } else if (!bt_uuid_cmp(((struct bt_gatt_chrc *)attr->user_data)->uuid,
                                 BT_UUID_BAS_BATTERY_LEVEL)) {
             LOG_DBG("Found battery level characteristics");
-            slot->batt_lvl_subscribe_params.disc_params = &slot->sub_discover_params;
-            slot->batt_lvl_subscribe_params.end_handle = slot->discover_params.end_handle;
-            slot->batt_lvl_subscribe_params.value_handle = bt_gatt_attr_value_handle(attr);
-            slot->batt_lvl_subscribe_params.notify = split_central_battery_level_notify_func;
-            slot->batt_lvl_subscribe_params.value = BT_GATT_CCC_NOTIFY;
-            split_central_subscribe(conn, &slot->batt_lvl_subscribe_params);
 
+            uint16_t value_handle = bt_gatt_attr_value_handle(attr);
+
+            // Track the handle (used by the "subscribed" readiness check).
+            slot->batt_lvl_subscribe_params.value_handle = value_handle;
+
+            // Explicitly clear any CCCD that may have been persisted in the bond
+            // database from a previous firmware version that subscribed to BAS
+            // notifications. Keeping the subscription active causes bt_gatt_notify
+            // on the peripheral to call sd_ble_gatts_hvx, which can trigger a
+            // SoftDevice assertion during BLE connection parameter renegotiation.
+            // CCC descriptor handle is always value_handle + 1 in Zephyr's BAS.
+            slot->batt_lvl_subscribe_params.ccc_handle = value_handle + 1;
+            slot->batt_lvl_subscribe_params.value = 0; // unsubscribe
+            bt_gatt_unsubscribe(conn, &slot->batt_lvl_subscribe_params);
+
+            // Read current level and schedule periodic polling instead.
             slot->batt_lvl_read_params.func = split_central_battery_level_read_func;
             slot->batt_lvl_read_params.handle_count = 1;
-            slot->batt_lvl_read_params.single.handle = bt_gatt_attr_value_handle(attr);
+            slot->batt_lvl_read_params.single.handle = value_handle;
             slot->batt_lvl_read_params.single.offset = 0;
             bt_gatt_read(conn, &slot->batt_lvl_read_params);
+            k_work_reschedule(&slot->batt_lvl_read_work, K_SECONDS(60));
 #endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING) */
         }
         break;
